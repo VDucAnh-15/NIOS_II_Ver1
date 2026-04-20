@@ -1,0 +1,104 @@
+#include <stdint.h>
+#include "system.h"
+#include "unistd.h"
+#include "sys/alt_stdio.h"
+#include "mpu6050.h"
+
+#define SAMPLE_BUF_SIZE        32u
+#define GYRO_THRESHOLD_DEFAULT 500u
+#define POLL_DELAY_US          10000u
+
+static int16_t gyro_x_buf[SAMPLE_BUF_SIZE];
+static int16_t gyro_y_buf[SAMPLE_BUF_SIZE];
+static int16_t gyro_z_buf[SAMPLE_BUF_SIZE];
+
+static uint32_t abs_u32_from_s16(int16_t v)
+{
+    if (v < 0) {
+        return (uint32_t)(-(int32_t)v);
+    }
+    return (uint32_t)v;
+}
+
+static uint32_t gyro_magnitude_from_sample(int16_t gx, int16_t gy, int16_t gz)
+{
+    return abs_u32_from_s16(gx) + abs_u32_from_s16(gy) + abs_u32_from_s16(gz);
+}
+
+static uint32_t compute_buffer_average(const int16_t *xbuf,
+                                      const int16_t *ybuf,
+                                      const int16_t *zbuf,
+                                      uint32_t count)
+{
+    uint32_t i;
+    uint32_t sum = 0u;
+
+    for (i = 0u; i < count; ++i) {
+        sum += gyro_magnitude_from_sample(xbuf[i], ybuf[i], zbuf[i]);
+    }
+
+    return (count == 0u) ? 0u : (sum / count);
+}
+
+int main(void)
+{
+    int16_t gx = 0;
+    int16_t gy = 0;
+    int16_t gz = 0;
+    uint32_t idx = 0u;
+    uint32_t threshold = GYRO_THRESHOLD_DEFAULT;
+    uint32_t sample_count = 0u;
+
+    alt_printf("\r\nMPU6050 gyro threshold demo\r\n");
+
+    if (mpu6050_init() != 0) {
+        alt_printf("MPU init failed\r\n");
+        while (1) {
+            usleep(1000000u);
+        }
+    }
+
+    alt_printf("MPU init ok\r\n");
+    alt_printf("Threshold=%x\r\n", (unsigned int)threshold);
+    alt_printf("Collecting gyro samples...\r\n");
+
+    while (1) {
+        if (mpu6050_read_gyro_raw(&gx, &gy, &gz) == 0) {
+            gyro_x_buf[idx] = gx;
+            gyro_y_buf[idx] = gy;
+            gyro_z_buf[idx] = gz;
+
+            sample_count++;
+            idx++;
+            if (idx >= SAMPLE_BUF_SIZE) {
+                idx = 0u;
+            }
+
+            if (sample_count >= SAMPLE_BUF_SIZE) {
+                uint32_t avg_mag = compute_buffer_average(gyro_x_buf, gyro_y_buf, gyro_z_buf, SAMPLE_BUF_SIZE);
+
+                alt_printf("GX=%d GY=%d GZ=%d AVG=%x TH=%x\r\n",
+                           (int)gx,
+                           (int)gy,
+                           (int)gz,
+                           (unsigned int)avg_mag,
+                           (unsigned int)threshold);
+
+                if (avg_mag >= threshold) {
+                    alt_printf("THRESHOLD HIT avg=%x\r\n", (unsigned int)avg_mag);
+                }
+            } else {
+                alt_printf("Warmup GX=%d GY=%d GZ=%d\r\n",
+                           (int)gx,
+                           (int)gy,
+                           (int)gz);
+            }
+        } else {
+            alt_printf("Gyro read failed\r\n");
+        }
+
+        usleep(POLL_DELAY_US);
+    }
+
+    return 0;
+}

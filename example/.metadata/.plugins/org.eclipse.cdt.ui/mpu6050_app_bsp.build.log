@@ -1,0 +1,6 @@
+02:04:54 **** Clean-only build of configuration Nios II for project mpu6050_app_bsp ****
+make clean 
+[BSP clean complete]
+
+02:04:54 Build Finished (took 257ms)
+

@@ -1,0 +1,6 @@
+01:36:25 **** Clean-only build of configuration Nios II for project nios_i2c_slave_bsp ****
+make clean 
+[BSP clean complete]
+
+01:36:26 Build Finished (took 314ms)
+

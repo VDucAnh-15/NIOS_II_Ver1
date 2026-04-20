@@ -1,0 +1,151 @@
+#include <stdint.h>
+#include "system.h"
+#include "unistd.h"
+#include "sys/alt_stdio.h"
+#include "altera_avalon_i2c.h"
+#include "mpu6050.h"
+
+#define CFG_I2C_TARGET_ADDR   0x26u
+
+#define CFG_REG_CONTROL       0x00u
+#define CFG_REG_THRESHOLD     0x01u
+#define CFG_REG_MPU_CFG0      0x02u
+#define CFG_REG_MPU_CFG1      0x03u
+#define CFG_REG_MPU_CFG2      0x04u
+#define CFG_REG_MPU_CFG3      0x05u
+
+#define CFG_CONTROL_ENABLE    (1u << 0)
+#define CFG_CONTROL_IRQ_CLEAR (1u << 1)
+#define CFG_CONTROL_START     (1u << 2)
+
+#define DIST_THRESHOLD_DEFAULT 1000u
+#define SAMPLE_DELAY_CYCLES    500000u
+#define GLITCH_ACCEL_THR       8192u
+#define GLITCH_GYRO_THR        12288u
+
+#define CFG0_PACK(smplrt_div, dlpf_cfg, accel_fs_sel, gyro_fs_sel, int_enable) \
+    ((((uint32_t)(int_enable)    & 0xFFu) << 15) | \
+     (((uint32_t)(gyro_fs_sel)   & 0x03u) << 13) | \
+     (((uint32_t)(accel_fs_sel)  & 0x03u) << 11) | \
+     (((uint32_t)(dlpf_cfg)      & 0x07u) << 8)  | \
+     (((uint32_t)(smplrt_div)    & 0xFFu) << 0))
+
+static ALT_AVALON_I2C_DEV_t *g_i2c = 0;
+
+static int cfg_i2c_init(void)
+{
+    g_i2c = alt_avalon_i2c_open(I2C_0_NAME);
+    if (g_i2c == 0) {
+        alt_printf("I2C open failed: %s\r\n", I2C_0_NAME);
+        return -1;
+    }
+
+    alt_avalon_i2c_master_target_set(g_i2c, CFG_I2C_TARGET_ADDR);
+    alt_printf("I2C open ok, target=%x\r\n", (unsigned int)CFG_I2C_TARGET_ADDR);
+    return 0;
+}
+
+static ALT_AVALON_I2C_STATUS_CODE cfg_write_u32(alt_u8 reg, alt_u32 value)
+{
+    alt_u8 tx[5];
+    ALT_AVALON_I2C_STATUS_CODE st;
+
+    tx[0] = reg;
+    tx[1] = (alt_u8)((value >> 24) & 0xFFu);
+    tx[2] = (alt_u8)((value >> 16) & 0xFFu);
+    tx[3] = (alt_u8)((value >> 8) & 0xFFu);
+    tx[4] = (alt_u8)(value & 0xFFu);
+
+    st = alt_avalon_i2c_master_tx(g_i2c, tx, 5u, 0u);
+    alt_printf("WRITE reg=%x data=%x st=%x\r\n",
+               (unsigned int)reg,
+               (unsigned int)value,
+               (unsigned int)st);
+    return st;
+}
+
+static ALT_AVALON_I2C_STATUS_CODE cfg_read_u32(alt_u8 reg, alt_u32 *value)
+{
+    alt_u8 tx = reg;
+    alt_u8 rx[4] = {0, 0, 0, 0};
+    ALT_AVALON_I2C_STATUS_CODE st;
+
+    st = alt_avalon_i2c_master_tx_rx(g_i2c, &tx, 1u, rx, 4u, 0u);
+    if (st == ALT_AVALON_I2C_SUCCESS) {
+        *value = ((alt_u32)rx[0] << 24) |
+                 ((alt_u32)rx[1] << 16) |
+                 ((alt_u32)rx[2] << 8) |
+                 ((alt_u32)rx[3]);
+    }
+
+    alt_printf("READ  reg=%x data=%x st=%x\r\n",
+               (unsigned int)reg,
+               (unsigned int)(st == ALT_AVALON_I2C_SUCCESS ? *value : 0u),
+               (unsigned int)st);
+    return st;
+}
+
+static void send_demo_config(void)
+{
+    cfg_write_u32(CFG_REG_THRESHOLD, DIST_THRESHOLD_DEFAULT);
+    cfg_write_u32(
+        CFG_REG_MPU_CFG0,
+        CFG0_PACK(
+            MPU6050_DEFAULT_SMPLRT_DIV,
+            MPU6050_DLPF_BW_44HZ,
+            0u,
+            0u,
+            0x01u
+        )
+    );
+    cfg_write_u32(CFG_REG_MPU_CFG1, SAMPLE_DELAY_CYCLES);
+    cfg_write_u32(CFG_REG_MPU_CFG2, GLITCH_ACCEL_THR);
+    cfg_write_u32(CFG_REG_MPU_CFG3, GLITCH_GYRO_THR);
+    cfg_write_u32(CFG_REG_CONTROL, CFG_CONTROL_ENABLE | CFG_CONTROL_START);
+}
+
+static void read_back_and_print(void)
+{
+    alt_u32 v0 = 0;
+    alt_u32 v1 = 0;
+    alt_u32 v2 = 0;
+    alt_u32 v3 = 0;
+    alt_u32 v4 = 0;
+    alt_u32 v5 = 0;
+
+    cfg_read_u32(CFG_REG_CONTROL, &v0);
+    cfg_read_u32(CFG_REG_THRESHOLD, &v1);
+    cfg_read_u32(CFG_REG_MPU_CFG0, &v2);
+    cfg_read_u32(CFG_REG_MPU_CFG1, &v3);
+    cfg_read_u32(CFG_REG_MPU_CFG2, &v4);
+    cfg_read_u32(CFG_REG_MPU_CFG3, &v5);
+
+    alt_printf("BACK control=%x th=%x c0=%x c1=%x c2=%x c3=%x\r\n",
+               (unsigned int)v0,
+               (unsigned int)v1,
+               (unsigned int)v2,
+               (unsigned int)v3,
+               (unsigned int)v4,
+               (unsigned int)v5);
+}
+
+int main(void)
+{
+    alt_printf("Start I2C config buffer test\r\n");
+
+    if (cfg_i2c_init() != 0) {
+        while (1) {
+            usleep(1000000);
+        }
+    }
+
+    send_demo_config();
+    usleep(10000);
+    read_back_and_print();
+
+    while (1) {
+        usleep(1000000);
+    }
+
+    return 0;
+}

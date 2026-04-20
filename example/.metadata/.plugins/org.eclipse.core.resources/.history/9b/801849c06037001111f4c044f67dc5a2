@@ -1,0 +1,109 @@
+#include <stdint.h>
+#include <stdio.h>
+#include "system.h"
+#include "unistd.h"
+#include "io.h"
+
+/* ================= REGISTER OFFSET ================= */
+#define MPU_CSR_STATUS_OFFSET      0x00
+#define MPU_CSR_ACCEL_X_OFFSET     0x04
+#define MPU_CSR_ACCEL_Y_OFFSET     0x08
+#define MPU_CSR_ACCEL_Z_OFFSET     0x0C
+#define MPU_CSR_GYRO_X_OFFSET      0x10
+#define MPU_CSR_GYRO_Y_OFFSET      0x14
+#define MPU_CSR_GYRO_Z_OFFSET      0x18
+#define MPU_CSR_SAMPLE_CNT_OFFSET  0x1C
+
+#define APP_PRINT_PERIOD_US        20000U
+
+/* ================= STATUS BIT ================= */
+#define MPU_STATUS_NEW_DATA_MSK    (1u << 0)
+#define MPU_STATUS_INIT_DONE_MSK   (1u << 1)
+#define MPU_STATUS_ERROR_MSK       (1u << 2)
+
+/* ================= CONFIG ================= */
+/* 👉 Đổi giá trị này nếu bạn config FS khác */
+#define ACCEL_SCALE   16384.0f   // ±2g
+#define GYRO_SCALE    131.0f     // ±250 dps (tùy MPU)
+#define GRAVITY       9.80665f
+
+/* ================= READ RAW ================= */
+static int16_t mpu_read_s16(uint32_t offset)
+{
+    return (int16_t)(IORD_32DIRECT(I2C_0_BASE, offset) & 0xFFFFu);
+}
+
+/* ================= CONVERT ================= */
+static float accel_to_ms2(int16_t raw)
+{
+    return ((float)raw / ACCEL_SCALE) * GRAVITY;
+}
+
+static float gyro_to_dps(int16_t raw)
+{
+    return ((float)raw / GYRO_SCALE);
+}
+
+/* ================= MAIN ================= */
+int main(void)
+{
+    int init_printed = 0;
+    int prev_error = 0;
+
+    printf("Nios2 MPU data (m/s2)\r\n");
+
+    while (1) {
+        uint32_t status = IORD_32DIRECT(I2C_0_BASE, MPU_CSR_STATUS_OFFSET);
+        int error_now = ((status & MPU_STATUS_ERROR_MSK) != 0u);
+
+        /* ===== INIT DONE ===== */
+        if ((status & MPU_STATUS_INIT_DONE_MSK) && !init_printed) {
+            init_printed = 1;
+            printf("MPU init done\r\n");
+        }
+
+        /* ===== ERROR HANDLE ===== */
+        if (error_now && !prev_error) {
+            printf("MPU error!\r\n");
+        } else if (!error_now && prev_error) {
+            printf("MPU recovered\r\n");
+        }
+        prev_error = error_now;
+
+        /* ===== READ DATA ===== */
+        int16_t ax = mpu_read_s16(MPU_CSR_ACCEL_X_OFFSET);
+        int16_t ay = mpu_read_s16(MPU_CSR_ACCEL_Y_OFFSET);
+        int16_t az = mpu_read_s16(MPU_CSR_ACCEL_Z_OFFSET);
+
+        int16_t gx = mpu_read_s16(MPU_CSR_GYRO_X_OFFSET);
+        int16_t gy = mpu_read_s16(MPU_CSR_GYRO_Y_OFFSET);
+        int16_t gz = mpu_read_s16(MPU_CSR_GYRO_Z_OFFSET);
+
+        uint32_t sample_cnt = IORD_32DIRECT(I2C_0_BASE, MPU_CSR_SAMPLE_CNT_OFFSET);
+
+        /* ===== CONVERT ===== */
+        float ax_ms2 = accel_to_ms2(ax);
+        float ay_ms2 = accel_to_ms2(ay);
+        float az_ms2 = accel_to_ms2(az);
+
+        float gx_dps = gyro_to_dps(gx);
+        float gy_dps = gyro_to_dps(gy);
+        float gz_dps = gyro_to_dps(gz);
+
+        /* ===== PRINT ===== */
+        printf("N=%lu | ", (unsigned long)sample_cnt);
+
+        printf("A[m/s2]: X=%.2f Y=%.2f Z=%.2f | ",
+               ax_ms2, ay_ms2, az_ms2);
+
+        printf("G[dps]: X=%.2f Y=%.2f Z=%.2f\r\n",
+               gx_dps, gy_dps, gz_dps);
+
+        /* ===== CLEAR NEW DATA FLAG ===== */
+        IOWR_32DIRECT(I2C_0_BASE, MPU_CSR_STATUS_OFFSET, 1u);
+
+        usleep(APP_PRINT_PERIOD_US);
+    }
+
+    return 0;
+}

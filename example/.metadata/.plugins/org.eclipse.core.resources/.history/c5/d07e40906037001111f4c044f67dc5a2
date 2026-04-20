@@ -1,0 +1,84 @@
+#include <stdint.h>
+#include "system.h"
+#include "unistd.h"
+#include "sys/alt_stdio.h"
+#include "io.h"
+
+#define MPU_CSR_STATUS_OFFSET      0x00
+#define MPU_CSR_ACCEL_X_OFFSET     0x04
+#define MPU_CSR_ACCEL_Y_OFFSET     0x08
+#define MPU_CSR_ACCEL_Z_OFFSET     0x0C
+#define MPU_CSR_GYRO_X_OFFSET      0x10
+#define MPU_CSR_GYRO_Y_OFFSET      0x14
+#define MPU_CSR_GYRO_Z_OFFSET      0x18
+#define MPU_CSR_SAMPLE_CNT_OFFSET  0x1C
+#define APP_PRINT_PERIOD_US        20000U
+
+#define MPU_STATUS_NEW_DATA_MSK    (1u << 0)
+#define MPU_STATUS_INIT_DONE_MSK   (1u << 1)
+#define MPU_STATUS_ERROR_MSK       (1u << 2)
+
+static int16_t mpu_read_s16(uint32_t offset)
+{
+    return (int16_t)(IORD_32DIRECT(I2C_0_BASE, offset) & 0xFFFFu);
+}
+
+int main(void)
+{
+    int init_printed = 0;
+    int prev_error = 0;
+
+    alt_printf("Nios2 print FPGA MPU data via JTAG UART\r\n");
+
+    while (1) {
+        uint32_t status = IORD_32DIRECT(I2C_0_BASE, MPU_CSR_STATUS_OFFSET);
+        int error_now = ((status & MPU_STATUS_ERROR_MSK) != 0u);
+
+        if ((status & MPU_STATUS_INIT_DONE_MSK) && !init_printed) {
+            init_printed = 1;
+            alt_printf("MPU init done\r\n");
+        }
+
+        if (error_now && !prev_error) {
+            alt_printf("MPU error flag from FPGA\r\n");
+        } else if (!error_now && prev_error) {
+            alt_printf("MPU recovered\r\n");
+        }
+        prev_error = error_now;
+
+        {
+            int16_t ax;
+            int16_t ay;
+            int16_t az;
+            int16_t gx;
+            int16_t gy;
+            int16_t gz;
+            uint32_t sample_cnt;
+
+            sample_cnt = IORD_32DIRECT(I2C_0_BASE, MPU_CSR_SAMPLE_CNT_OFFSET);
+            ax = mpu_read_s16(MPU_CSR_ACCEL_X_OFFSET);
+            ay = mpu_read_s16(MPU_CSR_ACCEL_Y_OFFSET);
+            az = mpu_read_s16(MPU_CSR_ACCEL_Z_OFFSET);
+            gx = mpu_read_s16(MPU_CSR_GYRO_X_OFFSET);
+            gy = mpu_read_s16(MPU_CSR_GYRO_Y_OFFSET);
+            gz = mpu_read_s16(MPU_CSR_GYRO_Z_OFFSET);
+
+            alt_printf("st=%x N=%x AX=%x AY=%x AZ=%x GX=%x GY=%x GZ=%x\r\n",
+                       (unsigned int)status,
+                       (unsigned int)sample_cnt,
+                       (unsigned int)((uint16_t)ax),
+                       (unsigned int)((uint16_t)ay),
+                       (unsigned int)((uint16_t)az),
+                       (unsigned int)((uint16_t)gx),
+                       (unsigned int)((uint16_t)gy),
+                       (unsigned int)((uint16_t)gz));
+
+            // Clear NEW_DATA latch in FPGA bridge (bit0 write-1-to-clear).
+            IOWR_32DIRECT(I2C_0_BASE, MPU_CSR_STATUS_OFFSET, 1u);
+        }
+
+        usleep(APP_PRINT_PERIOD_US);
+    }
+
+    return 0;
+}

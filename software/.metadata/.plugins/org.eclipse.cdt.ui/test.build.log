@@ -1,0 +1,9 @@
+00:19:58 **** Build of configuration Nios II for project test ****
+make all 
+Info: Building ../test_bsp/
+C:/intelFPGA_lite/17.1/nios2eds/bin/gnu/H-x86_64-mingw32/bin/make --no-print-directory -C ../test_bsp/
+[BSP build complete]
+[test build complete]
+
+00:19:59 Build Finished (took 667ms)
+

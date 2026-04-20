@@ -1,0 +1,311 @@
+diff --git a/D:\10.Quartus\NIOS_2\software\mpu6050_i2c\main.c b/D:\10.Quartus\NIOS_2\software\mpu6050_i2c\main.c
+new file mode 100644
+--- /dev/null
++++ b/D:\10.Quartus\NIOS_2\software\mpu6050_i2c\main.c
+@@ -0,0 +1,306 @@
++#include <stdint.h>
++#include "system.h"
++#include "unistd.h"
++#include "sys/alt_stdio.h"
++#include "altera_avalon_i2c.h"
++#include "mpu6050.h"
++
++#define CFG_I2C_TARGET_ADDR    0x26u
++
++#define CFG_REG_CONTROL        0x00u
++#define CFG_REG_THRESHOLD      0x01u
++#define CFG_REG_MPU_CFG0       0x02u
++#define CFG_REG_MPU_CFG1       0x03u
++#define CFG_REG_MPU_CFG2       0x04u
++#define CFG_REG_MPU_CFG3       0x05u
++
++#define CFG_CONTROL_ENABLE     (1u << 0)
++#define CFG_CONTROL_IRQ_CLEAR  (1u << 1)
++#define CFG_CONTROL_START      (1u << 2)
++
++#define DIST_THRESHOLD_DEFAULT 1000u
++#define SAMPLE_DELAY_CYCLES    500000u
++#define GLITCH_ACCEL_THR       8192u
++#define GLITCH_GYRO_THR        12288u
++
++#define CFG_RETRY_COUNT        3u
++#define CFG_RETRY_DELAY_US     2000u
++#define CFG_POST_WRITE_US      1000u
++#define CFG_POST_START_US      10000u
++
++#define MPU_ACCEL_FS_SEL_RAW   0u
++#define MPU_GYRO_FS_SEL_RAW    0u
++#define MPU_INT_ENABLE_MASK    0x01u
++
++#define CFG0_PACK(smplrt_div, dlpf_cfg, accel_fs_sel, gyro_fs_sel, int_enable) \
++    ((((uint32_t)(int_enable)   & 0xFFu) << 15) | \
++     (((uint32_t)(gyro_fs_sel)  & 0x03u) << 13) | \
++     (((uint32_t)(accel_fs_sel) & 0x03u) << 11) | \
++     (((uint32_t)(dlpf_cfg)     & 0x07u) << 8)  | \
++     (((uint32_t)(smplrt_div)   & 0xFFu) << 0))
++
++typedef struct
++{
++    alt_u32 threshold;
++    alt_u32 mpu_cfg0;
++    alt_u32 mpu_cfg1;
++    alt_u32 mpu_cfg2;
++    alt_u32 mpu_cfg3;
++} cfg_profile_t;
++
++static ALT_AVALON_I2C_DEV_t *g_i2c = 0;
++
++static ALT_AVALON_I2C_STATUS_CODE cfg_write_u32_once(alt_u8 reg, alt_u32 value)
++{
++    alt_u8 tx[5];
++
++    tx[0] = reg;
++    tx[1] = (alt_u8)((value >> 24) & 0xFFu);
++    tx[2] = (alt_u8)((value >> 16) & 0xFFu);
++    tx[3] = (alt_u8)((value >> 8) & 0xFFu);
++    tx[4] = (alt_u8)(value & 0xFFu);
++
++    return alt_avalon_i2c_master_tx(g_i2c, tx, 5u, 0u);
++}
++
++static ALT_AVALON_I2C_STATUS_CODE cfg_read_u32_once(alt_u8 reg, alt_u32 *value)
++{
++    alt_u8 tx = reg;
++    alt_u8 rx[4] = {0, 0, 0, 0};
++    ALT_AVALON_I2C_STATUS_CODE st;
++
++    st = alt_avalon_i2c_master_tx_rx(g_i2c, &tx, 1u, rx, 4u, 0u);
++    if (st == ALT_AVALON_I2C_SUCCESS) {
++        *value = ((alt_u32)rx[0] << 24) |
++                 ((alt_u32)rx[1] << 16) |
++                 ((alt_u32)rx[2] << 8)  |
++                 ((alt_u32)rx[3] << 0);
++    }
++
++    return st;
++}
++
++static int cfg_write_u32_retry(alt_u8 reg, alt_u32 value)
++{
++    ALT_AVALON_I2C_STATUS_CODE st;
++    alt_u32 attempt;
++
++    for (attempt = 0; attempt < CFG_RETRY_COUNT; ++attempt) {
++        st = cfg_write_u32_once(reg, value);
++        alt_printf("WRITE reg=%x data=%x try=%x st=%x\r\n",
++                   (unsigned int)reg,
++                   (unsigned int)value,
++                   (unsigned int)(attempt + 1u),
++                   (unsigned int)st);
++        if (st == ALT_AVALON_I2C_SUCCESS) {
++            return 0;
++        }
++        usleep(CFG_RETRY_DELAY_US);
++    }
++
++    return -1;
++}
++
++static int cfg_read_u32_retry(alt_u8 reg, alt_u32 *value)
++{
++    ALT_AVALON_I2C_STATUS_CODE st;
++    alt_u32 attempt;
++
++    for (attempt = 0; attempt < CFG_RETRY_COUNT; ++attempt) {
++        st = cfg_read_u32_once(reg, value);
++        alt_printf("READ  reg=%x data=%x try=%x st=%x\r\n",
++                   (unsigned int)reg,
++                   (unsigned int)(st == ALT_AVALON_I2C_SUCCESS ? *value : 0u),
++                   (unsigned int)(attempt + 1u),
++                   (unsigned int)st);
++        if (st == ALT_AVALON_I2C_SUCCESS) {
++            return 0;
++        }
++        usleep(CFG_RETRY_DELAY_US);
++    }
++
++    return -1;
++}
++
++static int cfg_expect_u32(alt_u8 reg, alt_u32 expected)
++{
++    alt_u32 value = 0;
++
++    if (cfg_read_u32_retry(reg, &value) != 0) {
++        alt_printf("VERIFY read failed reg=%x\r\n", (unsigned int)reg);
++        return -1;
++    }
++
++    if (value != expected) {
++        alt_printf("VERIFY mismatch reg=%x exp=%x got=%x\r\n",
++                   (unsigned int)reg,
++                   (unsigned int)expected,
++                   (unsigned int)value);
++        return -1;
++    }
++
++    return 0;
++}
++
++static int cfg_write_checked(alt_u8 reg, alt_u32 value)
++{
++    if (cfg_write_u32_retry(reg, value) != 0) {
++        return -1;
++    }
++
++    usleep(CFG_POST_WRITE_US);
++    return cfg_expect_u32(reg, value);
++}
++
++static int cfg_write_control(alt_u32 value)
++{
++    if (cfg_write_u32_retry(CFG_REG_CONTROL, value) != 0) {
++        return -1;
++    }
++
++    usleep(CFG_POST_WRITE_US);
++    return 0;
++}
++
++static int cfg_i2c_init(void)
++{
++    g_i2c = alt_avalon_i2c_open(I2C_0_NAME);
++    if (g_i2c == 0) {
++        alt_printf("I2C open failed: %s\r\n", I2C_0_NAME);
++        return -1;
++    }
++
++    alt_avalon_i2c_master_target_set(g_i2c, CFG_I2C_TARGET_ADDR);
++    alt_printf("I2C open ok, target=%x dev=%s\r\n",
++               (unsigned int)CFG_I2C_TARGET_ADDR,
++               I2C_0_NAME);
++    return 0;
++}
++
++static void cfg_dump_registers(void)
++{
++    alt_u32 control = 0;
++    alt_u32 threshold = 0;
++    alt_u32 cfg0 = 0;
++    alt_u32 cfg1 = 0;
++    alt_u32 cfg2 = 0;
++    alt_u32 cfg3 = 0;
++
++    (void)cfg_read_u32_retry(CFG_REG_CONTROL, &control);
++    (void)cfg_read_u32_retry(CFG_REG_THRESHOLD, &threshold);
++    (void)cfg_read_u32_retry(CFG_REG_MPU_CFG0, &cfg0);
++    (void)cfg_read_u32_retry(CFG_REG_MPU_CFG1, &cfg1);
++    (void)cfg_read_u32_retry(CFG_REG_MPU_CFG2, &cfg2);
++    (void)cfg_read_u32_retry(CFG_REG_MPU_CFG3, &cfg3);
++
++    alt_printf("BACK control=%x th=%x c0=%x c1=%x c2=%x c3=%x\r\n",
++               (unsigned int)control,
++               (unsigned int)threshold,
++               (unsigned int)cfg0,
++               (unsigned int)cfg1,
++               (unsigned int)cfg2,
++               (unsigned int)cfg3);
++}
++
++static int cfg_apply_profile(const cfg_profile_t *profile)
++{
++    alt_u32 control_value = 0;
++
++    alt_printf("Reset current session\r\n");
++    if (cfg_write_control(0u) != 0) {
++        return -1;
++    }
++
++    alt_printf("Program registers\r\n");
++    if (cfg_write_checked(CFG_REG_THRESHOLD, profile->threshold) != 0) {
++        return -1;
++    }
++    if (cfg_write_checked(CFG_REG_MPU_CFG0, profile->mpu_cfg0) != 0) {
++        return -1;
++    }
++    if (cfg_write_checked(CFG_REG_MPU_CFG1, profile->mpu_cfg1) != 0) {
++        return -1;
++    }
++    if (cfg_write_checked(CFG_REG_MPU_CFG2, profile->mpu_cfg2) != 0) {
++        return -1;
++    }
++    if (cfg_write_checked(CFG_REG_MPU_CFG3, profile->mpu_cfg3) != 0) {
++        return -1;
++    }
++
++    alt_printf("Enable and clear stale trigger\r\n");
++    if (cfg_write_control(CFG_CONTROL_ENABLE | CFG_CONTROL_IRQ_CLEAR) != 0) {
++        return -1;
++    }
++    if (cfg_write_control(CFG_CONTROL_ENABLE) != 0) {
++        return -1;
++    }
++
++    if (cfg_expect_u32(CFG_REG_CONTROL, CFG_CONTROL_ENABLE) != 0) {
++        return -1;
++    }
++
++    alt_printf("Send start pulse\r\n");
++    if (cfg_write_control(CFG_CONTROL_ENABLE | CFG_CONTROL_START) != 0) {
++        return -1;
++    }
++
++    usleep(CFG_POST_START_US);
++
++    if (cfg_read_u32_retry(CFG_REG_CONTROL, &control_value) != 0) {
++        return -1;
++    }
++
++    if (control_value != CFG_CONTROL_ENABLE) {
++        alt_printf("CONTROL unexpected after start exp=%x got=%x\r\n",
++                   (unsigned int)CFG_CONTROL_ENABLE,
++                   (unsigned int)control_value);
++        return -1;
++    }
++
++    return 0;
++}
++
++int main(void)
++{
++    cfg_profile_t profile;
++
++    profile.threshold = DIST_THRESHOLD_DEFAULT;
++    profile.mpu_cfg0  = CFG0_PACK(
++        MPU6050_DEFAULT_SMPLRT_DIV,
++        MPU6050_DLPF_BW_44HZ,
++        MPU_ACCEL_FS_SEL_RAW,
++        MPU_GYRO_FS_SEL_RAW,
++        MPU_INT_ENABLE_MASK
++    );
++    profile.mpu_cfg1  = SAMPLE_DELAY_CYCLES;
++    profile.mpu_cfg2  = GLITCH_ACCEL_THR;
++    profile.mpu_cfg3  = GLITCH_GYRO_THR;
++
++    alt_printf("\r\nStart MPU6050 config over internal I2C slave\r\n");
++
++    if (cfg_i2c_init() != 0) {
++        while (1) {
++            usleep(1000000);
++        }
++    }
++
++    if (cfg_apply_profile(&profile) != 0) {
++        alt_printf("CONFIG FAILED\r\n");
++        cfg_dump_registers();
++        while (1) {
++            usleep(1000000);
++        }
++    }
++
++    alt_printf("CONFIG OK\r\n");
++    cfg_dump_registers();
++    alt_printf("MPU engine started. With sample_delay=%x, full 256-sample window needs about 2.56s at 50MHz.\r\n",
++               (unsigned int)profile.mpu_cfg1);
++
++    while (1) {
++        usleep(1000000);
++    }
++
++    return 0;
++}
