@@ -1,41 +1,201 @@
 #include <stdint.h>
 #include "alt_types.h"
+#include "io.h"
 #include "sys/alt_stdio.h"
 #include "unistd.h"
 #include "../test_nios_i2c_master_bsp/system.h"
+#include "../test_nios_i2c_master_bsp/drivers/inc/altera_avalon_jtag_uart_regs.h"
 #include "i2c_master.h"
 
 #define I2C_BUS_HZ              100000u
 #define IDLE_DELAY_US           1000000u
-#define INIT_WAIT_STEP_US       50000u
-#define INIT_WAIT_MAX_STEPS     200u
-#define SNAPSHOT_GAP_US         250000u
-#define SNAPSHOT_RETRY_MAX      3u
+#define IRQ_POLL_DELAY_US       1000u
 
-#define FPGA_CFG_SLAVE_ADDR     0x26u
+#define FPGA_CFG_SLAVE_ADDR                 0x26u
 
-#define REG_CFG_PWR_MGMT_1      0x00u
-#define REG_CFG_SMPLRT_DIV      0x01u
-#define REG_CFG_CONFIG          0x02u
-#define REG_CFG_GYRO_CONFIG     0x03u
-#define REG_CFG_ACCEL_CONFIG    0x04u
-#define REG_CFG_INT_ENABLE      0x05u
+/* FPGA config-buffer slots written by Nios during phase-1 */
+#define FPGA_CFG_REG_PWR_MGMT_1            0x00u
+#define FPGA_CFG_REG_SMPLRT_DIV            0x01u
+#define FPGA_CFG_REG_CONFIG                0x02u
+#define FPGA_CFG_REG_GYRO_CONFIG           0x03u
+#define FPGA_CFG_REG_ACCEL_CONFIG          0x04u
+#define FPGA_CFG_REG_INT_ENABLE            0x05u
+#define FPGA_CFG_REG_THRESHOLD_L           0x10u
+#define FPGA_CFG_REG_THRESHOLD_H           0x11u
+#define FPGA_CFG_REG_APPLY                 0xFFu
 
-#define REG_THRESHOLD_L         0x10u
-#define REG_THRESHOLD_H         0x11u
-#define REG_STATUS              0x12u
-#define REG_TELEM_BASE          0x20u
-#define REG_TELEM_LEN           20u
-#define REG_APPLY               0xFFu
+/* Actual MPU6050 register addresses, for reference/debug only */
+#define MPU6050_I2C_ADDR                   0x68u
+#define MPU6050_REG_SMPLRT_DIV             0x19u
+#define MPU6050_REG_CONFIG                 0x1Au
+#define MPU6050_REG_GYRO_CONFIG            0x1Bu
+#define MPU6050_REG_ACCEL_CONFIG           0x1Cu
+#define MPU6050_REG_ACCEL_XOUT_H           0x3Bu
+#define MPU6050_REG_INT_ENABLE             0x38u
+#define MPU6050_REG_PWR_MGMT_1             0x6Bu
 
-#define CFG_PWR_MGMT_1          0x00u
-#define CFG_SMPLRT_DIV          0x07u
-#define CFG_DLPF_CFG            0x03u
-#define CFG_GYRO_CONFIG         0x00u
-#define CFG_ACCEL_CONFIG        0x00u
-#define CFG_INT_ENABLE          0x01u
+/* User-selectable MPU6050 runtime configuration */
+#define MPU6050_CFG_SAMPLE_RATE_HZ         50u
+#define MPU6050_CFG_ACCEL_RANGE_G          8u
+#define MPU6050_CFG_GYRO_RANGE_DPS         250u
+#define MPU6050_CFG_THRESHOLD_VALUE        5000u
 
-#define THRESHOLD_DEFAULT       1000u
+/* MPU6050 runtime configuration used by FPGA phase-2 engine */
+#define MPU6050_CFG_PWR_MGMT_1_WAKE        0x00u  /* clear sleep, internal clock */
+#define MPU6050_CFG_DLPF_42HZ              0x03u  /* accel ~44Hz, gyro ~42Hz */
+#define MPU6050_CFG_INT_DATA_RDY_EN        0x01u  /* bit0 = DATA_RDY_EN */
+
+#define MPU6050_ACCEL_FS_2G                0x00u  /* AFS_SEL = 0 */
+#define MPU6050_ACCEL_FS_4G                0x08u  /* AFS_SEL = 1 */
+#define MPU6050_ACCEL_FS_8G                0x10u  /* AFS_SEL = 2 */
+#define MPU6050_ACCEL_FS_16G               0x18u  /* AFS_SEL = 3 */
+
+#define MPU6050_GYRO_FS_250DPS             0x00u  /* FS_SEL = 0 */
+#define MPU6050_GYRO_FS_500DPS             0x08u  /* FS_SEL = 1 */
+#define MPU6050_GYRO_FS_1000DPS            0x10u  /* FS_SEL = 2 */
+#define MPU6050_GYRO_FS_2000DPS            0x18u  /* FS_SEL = 3 */
+
+#if   MPU6050_CFG_SAMPLE_RATE_HZ == 1000u
+#define MPU6050_CFG_SMPLRT_DIV_VALUE       0x00u
+#elif MPU6050_CFG_SAMPLE_RATE_HZ == 500u
+#define MPU6050_CFG_SMPLRT_DIV_VALUE       0x01u
+#elif MPU6050_CFG_SAMPLE_RATE_HZ == 250u
+#define MPU6050_CFG_SMPLRT_DIV_VALUE       0x03u
+#elif MPU6050_CFG_SAMPLE_RATE_HZ == 200u
+#define MPU6050_CFG_SMPLRT_DIV_VALUE       0x04u
+#elif MPU6050_CFG_SAMPLE_RATE_HZ == 125u
+#define MPU6050_CFG_SMPLRT_DIV_VALUE       0x07u
+#elif MPU6050_CFG_SAMPLE_RATE_HZ == 100u
+#define MPU6050_CFG_SMPLRT_DIV_VALUE       0x09u
+#elif MPU6050_CFG_SAMPLE_RATE_HZ == 50u
+#define MPU6050_CFG_SMPLRT_DIV_VALUE       0x13u
+#else
+#error Unsupported MPU6050_CFG_SAMPLE_RATE_HZ. Use 1000, 500, 250, 200, 125, 100, or 50.
+#endif
+
+#if   MPU6050_CFG_ACCEL_RANGE_G == 2u
+#define MPU6050_CFG_ACCEL_FS_VALUE         MPU6050_ACCEL_FS_2G
+#define MPU6050_CFG_ACCEL_RANGE_TEXT       "+/-2g"
+#elif MPU6050_CFG_ACCEL_RANGE_G == 4u
+#define MPU6050_CFG_ACCEL_FS_VALUE         MPU6050_ACCEL_FS_4G
+#define MPU6050_CFG_ACCEL_RANGE_TEXT       "+/-4g"
+#elif MPU6050_CFG_ACCEL_RANGE_G == 8u
+#define MPU6050_CFG_ACCEL_FS_VALUE         MPU6050_ACCEL_FS_8G
+#define MPU6050_CFG_ACCEL_RANGE_TEXT       "+/-8g"
+#elif MPU6050_CFG_ACCEL_RANGE_G == 16u
+#define MPU6050_CFG_ACCEL_FS_VALUE         MPU6050_ACCEL_FS_16G
+#define MPU6050_CFG_ACCEL_RANGE_TEXT       "+/-16g"
+#else
+#error Unsupported MPU6050_CFG_ACCEL_RANGE_G. Use 2, 4, 8, or 16.
+#endif
+
+#if   MPU6050_CFG_GYRO_RANGE_DPS == 250u
+#define MPU6050_CFG_GYRO_FS_VALUE          MPU6050_GYRO_FS_250DPS
+#define MPU6050_CFG_GYRO_RANGE_TEXT        "+/-250dps"
+#elif MPU6050_CFG_GYRO_RANGE_DPS == 500u
+#define MPU6050_CFG_GYRO_FS_VALUE          MPU6050_GYRO_FS_500DPS
+#define MPU6050_CFG_GYRO_RANGE_TEXT        "+/-500dps"
+#elif MPU6050_CFG_GYRO_RANGE_DPS == 1000u
+#define MPU6050_CFG_GYRO_FS_VALUE          MPU6050_GYRO_FS_1000DPS
+#define MPU6050_CFG_GYRO_RANGE_TEXT        "+/-1000dps"
+#elif MPU6050_CFG_GYRO_RANGE_DPS == 2000u
+#define MPU6050_CFG_GYRO_FS_VALUE          MPU6050_GYRO_FS_2000DPS
+#define MPU6050_CFG_GYRO_RANGE_TEXT        "+/-2000dps"
+#else
+#error Unsupported MPU6050_CFG_GYRO_RANGE_DPS. Use 250, 500, 1000, or 2000.
+#endif
+
+#define MPU6050_THRESHOLD_DEFAULT          MPU6050_CFG_THRESHOLD_VALUE
+#define IRQ_EXPORT_THRESHOLD_MSK 0x01u
+#define IRQ_EXPORT_TRIGGER_MSK   0x02u
+
+
+static void jtag_uart_puts_direct(const char *s)
+{
+    while (*s != '\0') {
+        while ((IORD_ALTERA_AVALON_JTAG_UART_CONTROL(JTAG_UART_0_BASE) &
+                ALTERA_AVALON_JTAG_UART_CONTROL_WSPACE_MSK) == 0u) {
+        }
+
+        IOWR_ALTERA_AVALON_JTAG_UART_DATA(JTAG_UART_0_BASE, (alt_u32)(alt_u8)(*s));
+        s++;
+    }
+}
+
+static void jtag_uart_put_u32_dec(alt_u32 value)
+{
+    char buf[11];
+    alt_u32 pos = 0u;
+
+    if (value == 0u) {
+        jtag_uart_puts_direct("0");
+        return;
+    }
+
+    while (value != 0u && pos < (alt_u32)sizeof(buf)) {
+        buf[pos++] = (char)('0' + (value % 10u));
+        value /= 10u;
+    }
+
+    while (pos != 0u) {
+        pos--;
+        while ((IORD_ALTERA_AVALON_JTAG_UART_CONTROL(JTAG_UART_0_BASE) &
+                ALTERA_AVALON_JTAG_UART_CONTROL_WSPACE_MSK) == 0u) {
+        }
+
+        IOWR_ALTERA_AVALON_JTAG_UART_DATA(JTAG_UART_0_BASE, (alt_u32)(alt_u8)buf[pos]);
+    }
+}
+
+static void idle_forever(void)
+{
+    while (1) {
+        usleep(IDLE_DELAY_US);
+    }
+}
+
+static alt_u8 irq_export_read(void)
+{
+    return (alt_u8)(IORD_32DIRECT(PIO_0_BASE, 0) & 0xFFu);
+}
+
+static void monitor_irq_export_forever(void)
+{
+    alt_u8 prev = irq_export_read();
+    alt_u32 trigger_count = 0u;
+    alt_u32 threshold_count = 0u;
+
+    alt_printf("Phase-2: FPGA Verilog owns MPU6050. NIOS monitors irq_export.\r\n");
+    alt_printf("irq_export bit0=threshold level, bit1=trigger pulse\r\n");
+
+    while (1) {
+        alt_u8 curr = irq_export_read();
+        alt_u8 rising = (alt_u8)(curr & (alt_u8)(~prev));
+
+        if ((rising & IRQ_EXPORT_TRIGGER_MSK) != 0u) {
+            trigger_count++;
+            alt_printf("IRQ_EXPORT trigger count=0x%x pio=0x%x\r\n",
+                       (unsigned int)trigger_count,
+                       (unsigned int)curr);
+        }
+
+        if ((rising & IRQ_EXPORT_THRESHOLD_MSK) != 0u) {
+            threshold_count++;
+            alt_printf("IRQ_EXPORT threshold high count=0x%x pio=0x%x\r\n",
+                       (unsigned int)threshold_count,
+                       (unsigned int)curr);
+        }
+
+        if (((prev & IRQ_EXPORT_THRESHOLD_MSK) != 0u) &&
+            ((curr & IRQ_EXPORT_THRESHOLD_MSK) == 0u)) {
+            alt_printf("IRQ_EXPORT threshold clear pio=0x%x\r\n",
+                       (unsigned int)curr);
+        }
+
+        prev = curr;
+        usleep(IRQ_POLL_DELAY_US);
+    }
+}
 
 static int fpga_cfg_write8(i2c_master_t *ctx, alt_u8 reg, alt_u8 value)
 {
@@ -53,22 +213,14 @@ static int fpga_cfg_write8(i2c_master_t *ctx, alt_u8 reg, alt_u8 value)
     return 0;
 }
 
-static int fpga_send_phase1_config(i2c_master_t *ctx, alt_u16 threshold)
+static int fpga_cfg_write8_named(i2c_master_t *ctx, alt_u8 reg, alt_u8 value, const char *name)
 {
-    if (fpga_cfg_write8(ctx, REG_CFG_PWR_MGMT_1,   CFG_PWR_MGMT_1)   != 0) return -1;
-    if (fpga_cfg_write8(ctx, REG_CFG_SMPLRT_DIV,   CFG_SMPLRT_DIV)   != 0) return -2;
-    if (fpga_cfg_write8(ctx, REG_CFG_CONFIG,       CFG_DLPF_CFG)     != 0) return -3;
-    if (fpga_cfg_write8(ctx, REG_CFG_GYRO_CONFIG,  CFG_GYRO_CONFIG)  != 0) return -4;
-    if (fpga_cfg_write8(ctx, REG_CFG_ACCEL_CONFIG, CFG_ACCEL_CONFIG) != 0) return -5;
-    if (fpga_cfg_write8(ctx, REG_CFG_INT_ENABLE,   CFG_INT_ENABLE)   != 0) return -6;
+    alt_printf("CFG wr %s reg=0x%x val=0x%x\r\n",
+               name,
+               (unsigned int)reg,
+               (unsigned int)value);
 
-    if (fpga_cfg_write8(ctx, REG_THRESHOLD_L, (alt_u8)(threshold & 0xFFu))       != 0) return -7;
-    if (fpga_cfg_write8(ctx, REG_THRESHOLD_H, (alt_u8)((threshold >> 8) & 0xFFu)) != 0) return -8;
-
-    // Mark configuration complete so FPGA starts phase-2 (MPU6050 runtime).
-    if (fpga_cfg_write8(ctx, REG_APPLY, 0x01u) != 0) return -9;
-
-    return 0;
+    return fpga_cfg_write8(ctx, reg, value);
 }
 
 static int fpga_cfg_read(i2c_master_t *ctx, alt_u8 reg, alt_u8 *buf, alt_u32 len)
@@ -87,41 +239,44 @@ static int fpga_cfg_read(i2c_master_t *ctx, alt_u8 reg, alt_u8 *buf, alt_u32 len
     return 0;
 }
 
-static int fpga_read_snapshot(i2c_master_t *ctx, alt_u8 *status, alt_u8 *telem)
+static int fpga_stage_phase1_config(i2c_master_t *ctx, alt_u16 threshold)
 {
-    alt_u32 retry;
+    if (fpga_cfg_write8_named(ctx, FPGA_CFG_REG_PWR_MGMT_1,   MPU6050_CFG_PWR_MGMT_1_WAKE,  "PWR")   != 0) return -1;
+    if (fpga_cfg_write8_named(ctx, FPGA_CFG_REG_SMPLRT_DIV,   MPU6050_CFG_SMPLRT_DIV_VALUE,   "SMPL")  != 0) return -2;
+    if (fpga_cfg_write8_named(ctx, FPGA_CFG_REG_CONFIG,       MPU6050_CFG_DLPF_42HZ,         "DLPF")  != 0) return -3;
+    if (fpga_cfg_write8_named(ctx, FPGA_CFG_REG_GYRO_CONFIG,  MPU6050_CFG_GYRO_FS_VALUE,     "GYRO")  != 0) return -4;
+    if (fpga_cfg_write8_named(ctx, FPGA_CFG_REG_ACCEL_CONFIG, MPU6050_CFG_ACCEL_FS_VALUE,    "ACCEL") != 0) return -5;
+    if (fpga_cfg_write8_named(ctx, FPGA_CFG_REG_INT_ENABLE,   MPU6050_CFG_INT_DATA_RDY_EN,   "INT")   != 0) return -6;
+    if (fpga_cfg_write8_named(ctx, FPGA_CFG_REG_THRESHOLD_L, (alt_u8)(threshold & 0xFFu),        "TH_L") != 0) return -7;
+    if (fpga_cfg_write8_named(ctx, FPGA_CFG_REG_THRESHOLD_H, (alt_u8)((threshold >> 8) & 0xFFu), "TH_H") != 0) return -8;
 
-    for (retry = 0u; retry < SNAPSHOT_RETRY_MAX; retry++) {
-        if (fpga_cfg_read(ctx, REG_STATUS, status, 1u) == 0 &&
-            fpga_cfg_read(ctx, REG_TELEM_BASE, telem, REG_TELEM_LEN) == 0) {
-            return 0;
-        }
+    return 0;
+}
 
-        usleep(1000u);
-    }
-
-    return -1;
+static int fpga_apply_phase1(i2c_master_t *ctx)
+{
+    return fpga_cfg_write8_named(ctx, FPGA_CFG_REG_APPLY, 0x01u, "APPLY");
 }
 
 static int fpga_verify_phase1_config(i2c_master_t *ctx, alt_u16 threshold)
 {
     const alt_u8 regs[] = {
-        REG_CFG_PWR_MGMT_1,
-        REG_CFG_SMPLRT_DIV,
-        REG_CFG_CONFIG,
-        REG_CFG_GYRO_CONFIG,
-        REG_CFG_ACCEL_CONFIG,
-        REG_CFG_INT_ENABLE,
-        REG_THRESHOLD_L,
-        REG_THRESHOLD_H
+        FPGA_CFG_REG_PWR_MGMT_1,
+        FPGA_CFG_REG_SMPLRT_DIV,
+        FPGA_CFG_REG_CONFIG,
+        FPGA_CFG_REG_GYRO_CONFIG,
+        FPGA_CFG_REG_ACCEL_CONFIG,
+        FPGA_CFG_REG_INT_ENABLE,
+        FPGA_CFG_REG_THRESHOLD_L,
+        FPGA_CFG_REG_THRESHOLD_H
     };
     const alt_u8 expected[] = {
-        CFG_PWR_MGMT_1,
-        CFG_SMPLRT_DIV,
-        CFG_DLPF_CFG,
-        CFG_GYRO_CONFIG,
-        CFG_ACCEL_CONFIG,
-        CFG_INT_ENABLE,
+        MPU6050_CFG_PWR_MGMT_1_WAKE,
+        MPU6050_CFG_SMPLRT_DIV_VALUE,
+        MPU6050_CFG_DLPF_42HZ,
+        MPU6050_CFG_GYRO_FS_VALUE,
+        MPU6050_CFG_ACCEL_FS_VALUE,
+        MPU6050_CFG_INT_DATA_RDY_EN,
         (alt_u8)(threshold & 0xFFu),
         (alt_u8)((threshold >> 8) & 0xFFu)
     };
@@ -158,153 +313,77 @@ static int fpga_verify_phase1_config(i2c_master_t *ctx, alt_u16 threshold)
     return mismatch;
 }
 
-static alt_u32 pack_u32_le(const alt_u8 *b)
+static int run_phase1(i2c_master_t *cfg_i2c, alt_u16 threshold)
 {
-    return ((alt_u32)b[0]) |
-           ((alt_u32)b[1] << 8) |
-           ((alt_u32)b[2] << 16) |
-           ((alt_u32)b[3] << 24);
+    int status;
+
+    alt_printf("\r\nPhase-1: NIOS I2C master -> FPGA config buffer\r\n");
+
+    status = fpga_stage_phase1_config(cfg_i2c, threshold);
+    if (status != 0) {
+        alt_printf("FPGA phase-1 staging failed rc=0x%x\r\n", (unsigned int)status);
+        return -1;
+    }
+
+    status = fpga_verify_phase1_config(cfg_i2c, threshold);
+    if (status != 0) {
+        alt_printf("Phase-1 verify failed rc=0x%x\r\n", (unsigned int)status);
+        return -2;
+    }
+
+    status = fpga_apply_phase1(cfg_i2c);
+    if (status != 0) {
+        alt_printf("Phase-1 apply failed rc=0x%x\r\n", (unsigned int)status);
+        return -3;
+    }
+
+    alt_printf("Phase-1 apply done. threshold=0x%x\r\n", (unsigned int)threshold);
+    return 0;
+}
+
+static void release_i2c_control(i2c_master_t *ctx)
+{
+    if (ctx != NULL && ctx->dev != NULL) {
+        alt_avalon_i2c_disable(ctx->dev);
+        ctx->dev = NULL;
+        ctx->bus_hz = 0u;
+    }
 }
 
 int main(void)
 {
     i2c_master_t cfg_i2c = { 0 };
-    alt_u16 threshold = THRESHOLD_DEFAULT;
-    alt_u8 status_reg = 0u;
-    alt_u8 status_snap1 = 0u;
-    alt_u8 status_snap2 = 0u;
-    alt_u8 init_ok = 0u;
-    alt_u8 telem[REG_TELEM_LEN];
-    alt_u8 telem_snap2[REG_TELEM_LEN];
-    alt_u16 accel_x_raw;
-    alt_u16 accel_y_raw;
-    alt_u16 accel_z_raw;
-    alt_u16 gyro_x_raw;
-    alt_u16 gyro_y_raw;
-    alt_u16 gyro_z_raw;
-    alt_u32 sample_count_1;
-    alt_u32 sample_count_2;
-    alt_u32 distance_avg;
-    alt_u32 step;
+    alt_u16 threshold = MPU6050_THRESHOLD_DEFAULT;
     int status;
 
-    alt_printf("\r\nPhase-1: NIOS I2C master -> FPGA I2C slave\r\n");
+    jtag_uart_puts_direct("\r\n[BOOT] main entered\r\n");
+    alt_printf("\r\nNIOS config-only flow start\r\n");
+    alt_printf("MPU6050 cfg: rate=");
+    jtag_uart_put_u32_dec((alt_u32)MPU6050_CFG_SAMPLE_RATE_HZ);
+    alt_printf("Hz accel=%s gyro=%s threshold=0x%x\r\n",
+               MPU6050_CFG_ACCEL_RANGE_TEXT,
+               MPU6050_CFG_GYRO_RANGE_TEXT,
+               (unsigned int)threshold);
 
     status = i2c_master_open(&cfg_i2c, I2C_0_NAME, I2C_BUS_HZ);
     if (status != ALT_AVALON_I2C_SUCCESS) {
+        jtag_uart_puts_direct("[BOOT] i2c_master_open failed\r\n");
         alt_printf("I2C open failed st=0x%x %s\r\n",
                    (unsigned int)status,
                    i2c_master_status_str((ALT_AVALON_I2C_STATUS_CODE)status));
-        while (1) {
-            usleep(IDLE_DELAY_US);
-        }
+        idle_forever();
     }
 
-    status = fpga_send_phase1_config(&cfg_i2c, threshold);
-    if (status != 0) {
-        alt_printf("FPGA phase-1 config failed rc=0x%x\r\n", (unsigned int)status);
-        while (1) {
-            usleep(IDLE_DELAY_US);
-        }
+    jtag_uart_puts_direct("[BOOT] i2c_master_open ok\r\n");
+
+    if (run_phase1(&cfg_i2c, threshold) != 0) {
+        alt_printf("Phase-1 failed. Stop.\r\n");
+        release_i2c_control(&cfg_i2c);
+        idle_forever();
     }
 
-    alt_printf("Phase-1 config done. threshold=0x%x\r\n", (unsigned int)threshold);
-
-    status = fpga_verify_phase1_config(&cfg_i2c, threshold);
-    if (status < 0) {
-        while (1) {
-            usleep(IDLE_DELAY_US);
-        }
-    }
-
-    alt_printf("Wait init_done(bit1) before telemetry confirm...\r\n");
-
-    for (step = 0u; step < INIT_WAIT_MAX_STEPS; step++) {
-        if (fpga_cfg_read(&cfg_i2c, REG_STATUS, &status_reg, 1u) != 0) {
-            usleep(INIT_WAIT_STEP_US);
-            continue;
-        }
-
-        if ((step % 10u) == 0u) {
-            alt_printf("ST=0x%x waiting init...\r\n", (unsigned int)status_reg);
-        }
-
-        if ((status_reg & 0x04u) != 0u) {
-            alt_printf("MPU error bit set. ST=0x%x\r\n", (unsigned int)status_reg);
-            break;
-        }
-
-        if ((status_reg & 0x02u) != 0u) {
-            init_ok = 1u;
-            break;
-        }
-
-        usleep(INIT_WAIT_STEP_US);
-    }
-
-    if (!init_ok) {
-        alt_printf("INIT not done. Verilog<->MPU phase-2 not confirmed.\r\n");
-        while (1) {
-            usleep(IDLE_DELAY_US);
-        }
-    }
-
-    if (fpga_read_snapshot(&cfg_i2c, &status_snap1, telem) != 0) {
-        alt_printf("Snapshot-1 read failed\r\n");
-        while (1) {
-            usleep(IDLE_DELAY_US);
-        }
-    }
-
-    sample_count_1 = pack_u32_le(&telem[0]);
-    distance_avg = pack_u32_le(&telem[16]);
-    alt_printf("SNAP1 ST=0x%x CNT=0x%x AVG=0x%x\r\n",
-               (unsigned int)status_snap1,
-               (unsigned int)sample_count_1,
-               (unsigned int)distance_avg);
-
-    usleep(SNAPSHOT_GAP_US);
-
-    if (fpga_read_snapshot(&cfg_i2c, &status_snap2, telem_snap2) != 0) {
-        alt_printf("Snapshot-2 read failed\r\n");
-        while (1) {
-            usleep(IDLE_DELAY_US);
-        }
-    }
-
-    sample_count_2 = pack_u32_le(&telem_snap2[0]);
-    accel_x_raw = (alt_u16)(((alt_u16)telem_snap2[4] << 8) | telem_snap2[5]);
-    accel_y_raw = (alt_u16)(((alt_u16)telem_snap2[6] << 8) | telem_snap2[7]);
-    accel_z_raw = (alt_u16)(((alt_u16)telem_snap2[8] << 8) | telem_snap2[9]);
-    gyro_x_raw  = (alt_u16)(((alt_u16)telem_snap2[10] << 8) | telem_snap2[11]);
-    gyro_y_raw  = (alt_u16)(((alt_u16)telem_snap2[12] << 8) | telem_snap2[13]);
-    gyro_z_raw  = (alt_u16)(((alt_u16)telem_snap2[14] << 8) | telem_snap2[15]);
-    distance_avg = pack_u32_le(&telem_snap2[16]);
-
-    alt_printf("SNAP2 ST=0x%x CNT=0x%x AVG=0x%x\r\n",
-               (unsigned int)status_snap2,
-               (unsigned int)sample_count_2,
-               (unsigned int)distance_avg);
-
-    if (sample_count_2 > sample_count_1) {
-        alt_printf("CONFIRM: Verilog<->MPU6050 running (CNT increased).\r\n");
-    } else {
-        alt_printf("NOT CONFIRMED: CNT not increased. Check MPU wiring/pull-up/reset.\r\n");
-    }
-
-    alt_printf("ACC_RAW X=0x%x Y=0x%x Z=0x%x\r\n",
-               (unsigned int)accel_x_raw,
-               (unsigned int)accel_y_raw,
-               (unsigned int)accel_z_raw);
-    alt_printf("GYR_RAW X=0x%x Y=0x%x Z=0x%x\r\n",
-               (unsigned int)gyro_x_raw,
-               (unsigned int)gyro_y_raw,
-               (unsigned int)gyro_z_raw);
-    alt_printf("Done. Enter idle loop.\r\n");
-
-    while (1) {
-        usleep(IDLE_DELAY_US);
-    }
+    release_i2c_control(&cfg_i2c);
+    monitor_irq_export_forever();
 
     return 0;
 }

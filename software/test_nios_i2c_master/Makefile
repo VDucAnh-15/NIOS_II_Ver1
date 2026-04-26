@@ -144,7 +144,6 @@ ELF := test_nios_i2c_master.elf
 # Paths to C, C++, and assembly source files.
 C_SRCS += i2c_master.c
 C_SRCS += main.c
-C_SRCS += mpu6050.c
 CXX_SRCS :=
 ASM_SRCS :=
 
