@@ -1,9 +1,9 @@
-01:05:30 **** Incremental Build of configuration Nios II for project test_nios_i2c_master ****
+10:35:51 **** Incremental Build of configuration Nios II for project test_nios_i2c_master ****
 make all 
 Info: Building ../test_nios_i2c_master_bsp/
 C:/intelFPGA_lite/17.1/nios2eds/bin/gnu/H-x86_64-mingw32/bin/make --no-print-directory -C ../test_nios_i2c_master_bsp/
 [BSP build complete]
 [test_nios_i2c_master build complete]
 
-01:05:30 Build Finished (took 651ms)
+10:35:51 Build Finished (took 538ms)
 
