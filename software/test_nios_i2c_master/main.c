@@ -38,7 +38,7 @@
 #define MPU6050_CFG_SAMPLE_RATE_HZ         50u
 #define MPU6050_CFG_ACCEL_RANGE_G          8u
 #define MPU6050_CFG_GYRO_RANGE_DPS         250u
-#define MPU6050_CFG_THRESHOLD_VALUE        5000u
+#define MPU6050_CFG_THRESHOLD_RAW          5000u
 
 /* MPU6050 runtime configuration used by FPGA phase-2 engine */
 #define MPU6050_CFG_PWR_MGMT_1_WAKE        0x00u  /* clear sleep, internal clock */
@@ -92,20 +92,28 @@
 #if   MPU6050_CFG_GYRO_RANGE_DPS == 250u
 #define MPU6050_CFG_GYRO_FS_VALUE          MPU6050_GYRO_FS_250DPS
 #define MPU6050_CFG_GYRO_RANGE_TEXT        "+/-250dps"
+#define MPU6050_GYRO_LSB_PER_DPS_NUM       131u
+#define MPU6050_GYRO_LSB_PER_DPS_DEN       1u
 #elif MPU6050_CFG_GYRO_RANGE_DPS == 500u
 #define MPU6050_CFG_GYRO_FS_VALUE          MPU6050_GYRO_FS_500DPS
 #define MPU6050_CFG_GYRO_RANGE_TEXT        "+/-500dps"
+#define MPU6050_GYRO_LSB_PER_DPS_NUM       131u
+#define MPU6050_GYRO_LSB_PER_DPS_DEN       2u
 #elif MPU6050_CFG_GYRO_RANGE_DPS == 1000u
 #define MPU6050_CFG_GYRO_FS_VALUE          MPU6050_GYRO_FS_1000DPS
 #define MPU6050_CFG_GYRO_RANGE_TEXT        "+/-1000dps"
+#define MPU6050_GYRO_LSB_PER_DPS_NUM       328u
+#define MPU6050_GYRO_LSB_PER_DPS_DEN       10u
 #elif MPU6050_CFG_GYRO_RANGE_DPS == 2000u
 #define MPU6050_CFG_GYRO_FS_VALUE          MPU6050_GYRO_FS_2000DPS
 #define MPU6050_CFG_GYRO_RANGE_TEXT        "+/-2000dps"
+#define MPU6050_GYRO_LSB_PER_DPS_NUM       164u
+#define MPU6050_GYRO_LSB_PER_DPS_DEN       10u
 #else
 #error Unsupported MPU6050_CFG_GYRO_RANGE_DPS. Use 250, 500, 1000, or 2000.
 #endif
 
-#define MPU6050_THRESHOLD_DEFAULT          MPU6050_CFG_THRESHOLD_VALUE
+#define MPU6050_THRESHOLD_DEFAULT          MPU6050_CFG_THRESHOLD_RAW
 #define IRQ_EXPORT_THRESHOLD_MSK 0x01u
 #define IRQ_EXPORT_TRIGGER_MSK   0x02u
 
@@ -360,9 +368,11 @@ int main(void)
     alt_printf("\r\nNIOS config-only flow start\r\n");
     alt_printf("MPU6050 cfg: rate=");
     jtag_uart_put_u32_dec((alt_u32)MPU6050_CFG_SAMPLE_RATE_HZ);
-    alt_printf("Hz accel=%s gyro=%s threshold=0x%x\r\n",
+    alt_printf("Hz accel=%s gyro=%s threshold_raw=",
                MPU6050_CFG_ACCEL_RANGE_TEXT,
-               MPU6050_CFG_GYRO_RANGE_TEXT,
+               MPU6050_CFG_GYRO_RANGE_TEXT);
+    jtag_uart_put_u32_dec((alt_u32)threshold);
+    alt_printf(" raw=0x%x\r\n",
                (unsigned int)threshold);
 
     status = i2c_master_open(&cfg_i2c, I2C_0_NAME, I2C_BUS_HZ);
